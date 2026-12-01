@@ -74,7 +74,7 @@ jobs:
           client-id: ${{ secrets.APP_CLIENT_ID }}
           private-key: ${{ secrets.APP_ID_PRIVATE_KEY }}
           owner: blanketops
-          repositories: environments-api
+          repositories: environments-server
 
       - name: Checkout
         uses: actions/checkout@v7
