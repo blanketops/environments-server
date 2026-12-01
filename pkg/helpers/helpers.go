@@ -37,25 +37,6 @@ var PlatformDependencies = []types.CRStatus{
 	{Name: "kourier", Namespace: "kourier-system", Kind: "kourier", Phase: "Ready", Labels: map[string]string{"provider": "kourier"}, Annotations: map[string]string{"description": "Kourier — Knative ingress/networking layer"}},
 }
 
-func isPlatformDependency(kind string) bool {
-	platformDeps := map[string]bool{
-		"carvel": true, "argoevents": true, "tekton-pipelines": true,
-		"tekton-dashboard": true, "shipwright": true, "crossplane": true,
-		"externalsecrets": true, "buildstrategies": true,
-		"flux": true, "knative": true, "kourier": true,
-	}
-	return platformDeps[kind]
-}
-
-func filterPlatformDependencies(kind string) []types.CRStatus {
-	for _, dep := range PlatformDependencies {
-		if dep.Kind == kind {
-			return []types.CRStatus{dep}
-		}
-	}
-	return nil
-}
-
 func WriteJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -75,17 +56,4 @@ func Decode[T any](r *http.Request) (T, error) {
 		return v, fmt.Errorf("invalid request body: %w", err)
 	}
 	return v, nil
-}
-
-func cors(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Accept")
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		http.DefaultServeMux.ServeHTTP(w, r)
-	})
 }
