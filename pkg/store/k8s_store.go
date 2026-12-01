@@ -339,10 +339,10 @@ func (s *K8sStore) GetEvents(kind, namespace, name string) ([]types.CREvent, err
 
 func (s *K8sStore) unstructuredToCRStatus(u *unstructured.Unstructured, kind string) (types.CRStatus, error) {
 	cr := types.CRStatus{
-		Name:      u.GetName(),
-		Namespace: u.GetNamespace(),
-		Kind:      kind,
-		Labels:    u.GetLabels(),
+		Name:        u.GetName(),
+		Namespace:   u.GetNamespace(),
+		Kind:        kind,
+		Labels:      u.GetLabels(),
 		Annotations: u.GetAnnotations(),
 	}
 

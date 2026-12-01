@@ -37,9 +37,8 @@ func HandleCreate(s *store.K8sStore) http.HandlerFunc {
 			helpers.WriteErr(w, 400, err.Error(), "BadRequest")
 			return
 		}
-		name := body.Metadata.Name
-		if name == "" {
-			name = fmt.Sprintf("%s-%d", kind, time.Now().UnixMilli())
+		if body.Metadata.Name == "" {
+			body.Metadata.Name = fmt.Sprintf("%s-%d", kind, time.Now().UnixMilli())
 		}
 
 		// Platform dependencies (not K8s CRs) - cannot create
