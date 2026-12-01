@@ -1,139 +1,273 @@
+# =============================================================================
+# release.yml — Publish a signed, attested GitHub Release
+#
+# Fires on push of a v* tag (finalize-release.yml creates it). Builds the
+# environments-server binaries from the tagged commit, signs and attests
+# them, signs and attests the container image ko.yml publishes for the same
+# tag, and publishes a GitHub Release with notes from git-cliff.
+# CHANGELOG.md itself is generated and committed by finalize-release.yml
+# before it tags; this workflow only reads it.
+#
+# Supply chain (all keyless — Sigstore via this workflow's GitHub OIDC
+# identity, no long-lived signing keys):
+#   binaries   — SLSA build provenance via actions/attest-build-provenance
+#                over every binary and checksums.txt. The signed Sigstore
+#                bundle is attached to the release as *.sigstore.json, which
+#                the OpenSSF Scorecard Signed-Releases check recognises.
+#   image      — cosign signature on the image digest, plus SLSA build
+#                provenance pushed to GHCR alongside the image.
+#
+# Verify:
+#   gh attestation verify environments-server-linux-amd64 -R blanketops/environments-server
+#   gh attestation verify oci://ghcr.io/blanketops/environments-server:<tag> -R blanketops/environments-server
+#   cosign verify ghcr.io/blanketops/environments-server@<digest> \
+#     --certificate-identity-regexp '^https://github.com/blanketops/environments-server/' \
+#     --certificate-oidc-issuer https://token.actions.githubusercontent.com
+#
+# Trigger scope:
+#   push tags matching v*
+#
+# Secrets required:
+#   GITHUB_TOKEN              — release creation, GHCR login, attestations
+#   RELEASER_APP_ID           — Releaser App (blanketops/environments-bots)
+#   RELEASER_APP_PRIVATE_KEY  — Releaser App private key
+# =============================================================================
+
 name: Release
+
 on:
-    push:
-        tags:
-            - "v*"
+  push:
+    tags:
+      - "v*"
+
 permissions:
-    contents: write
-    packages: read
+  contents: write       # create the release, upload assets
+  packages: write       # push cosign signature + provenance to GHCR
+  id-token: write       # Sigstore keyless signing via GitHub OIDC
+  attestations: write   # store build provenance on GitHub
+
 env:
-    IMAGE_REPO: ghcr.io/blanketops/environments-server
+  BINARY_NAME: environments-server
+  IMAGE_REPO: ghcr.io/blanketops/environments-server
+  GITCLIFF_VERSION: "2.13.0"
+
 jobs:
-    release:
-      # Zenith self-hosted pool.
-      runs-on: self-hosted
-      steps:
-        - name: Checkout tag
-          uses: actions/checkout@v7
-          with:
-            fetch-depth: 0
+  release:
+    name: Build, Sign, Attest, Release
+    runs-on: self-hosted
+    timeout-minutes: 30
+    steps:
+      # ─────────────────────────────────────────────────────────────────────
+      # Source + toolchain
+      # ─────────────────────────────────────────────────────────────────────
+      - name: Checkout tag
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
-        - name: Install git-cliff
-          run: |
-              GITCLIFF_VERSION="2.13.0"
-              curl -L "https://github.com/orhun/git-cliff/releases/download/v${GITCLIFF_VERSION}/git-cliff-${GITCLIFF_VERSION}-x86_64-unknown-linux-gnu.tar.gz" -o git-cliff.tar.gz
-              tar xzf git-cliff.tar.gz
-              sudo mv "git-cliff-${GITCLIFF_VERSION}/git-cliff" /usr/local/bin/git-cliff
-              rm -rf git-cliff.tar.gz "git-cliff-${GITCLIFF_VERSION}"
-              git-cliff --version
+      - name: Ensure Go installed
+        run: |
+          GO_VERSION=$(grep '^go ' go.mod | awk '{print $2}')
+          if [ ! -x "/usr/local/go/bin/go" ] || ! /usr/local/go/bin/go version | grep -q "go${GO_VERSION}"; then
+            echo "Installing Go $GO_VERSION"
+            cd /tmp
+            curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" -o go.tar.gz
+            sudo rm -rf /usr/local/go
+            sudo tar -C /usr/local -xzf go.tar.gz
+          fi
+          echo "/usr/local/go/bin" >> $GITHUB_PATH
+          go version
 
-        # CHANGELOG.md is generated and committed by finalize-release.yml,
-        # synchronously, before it merges main back into develop -- doing it
-        # there instead of here closes a race where this workflow (triggered
-        # asynchronously by the tag push) used to commit the changelog to
-        # main after finalize-release.yml had already synced develop,
-        # leaving develop permanently missing that commit. Checking out main
-        # here just gets onto the tip finalize-release.yml already updated.
-        - name: Checkout main
-          run: |
-              git checkout main
-              git pull origin main
+      - name: Install git-cliff
+        run: |
+          if ! git-cliff --version 2>/dev/null | grep -q "${GITCLIFF_VERSION}"; then
+            cd /tmp
+            curl -fsSL "https://github.com/orhun/git-cliff/releases/download/v${GITCLIFF_VERSION}/git-cliff-${GITCLIFF_VERSION}-x86_64-unknown-linux-gnu.tar.gz" -o git-cliff.tar.gz
+            tar xzf git-cliff.tar.gz
+            sudo mv "git-cliff-${GITCLIFF_VERSION}/git-cliff" /usr/local/bin/git-cliff
+            rm -rf git-cliff.tar.gz "git-cliff-${GITCLIFF_VERSION}"
+          fi
+          git-cliff --version
 
-        - name: Generate release notes
-          run: git-cliff --config .cliff.toml --latest --output RELEASE_NOTES.md
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3
 
-        # crane is baked into the runner image (zenith-runner-toolchain 1.0.11+).
-        - name: Check crane
-          run: crane version
+      # ─────────────────────────────────────────────────────────────────────
+      # Binaries — built from the tagged commit, before switching to main
+      # ─────────────────────────────────────────────────────────────────────
+      - name: Build binaries
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          mkdir -p dist
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            GOOS="${target%/*}"; GOARCH="${target#*/}"
+            OUT="dist/${BINARY_NAME}-${GOOS}-${GOARCH}"
+            echo "Building ${OUT}"
+            GOOS="$GOOS" GOARCH="$GOARCH" go build -trimpath -ldflags="-s -w" -o "$OUT" .
+          done
+          (cd dist && sha256sum ${BINARY_NAME}-* > checksums.txt)
+          cat dist/checksums.txt
 
-        - name: Login to GHCR
-          uses: docker/login-action@v4
-          with:
-            registry: ghcr.io
-            username: ${{ github.actor }}
-            password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Attest binary provenance
+        id: attest-binaries
+        uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: |
+            dist/${{ env.BINARY_NAME }}-*
+            dist/checksums.txt
 
-        # ko.yml builds and pushes this same tag concurrently (both fire on
-        # the same tag push) — poll rather than assume it's already there.
-        - name: Resolve container image digest
-          id: image
-          run: |
-              IMAGE_TAG="${{ env.IMAGE_REPO }}:${{ github.ref_name }}"
-              DIGEST=""
-              for i in $(seq 1 30); do
-                DIGEST=$(crane digest "$IMAGE_TAG" 2>/dev/null) && break
-                echo "Waiting for $IMAGE_TAG to be published ($i/30)..."
-                sleep 10
-              done
-              if [[ -z "$DIGEST" ]]; then
-                echo "::warning::Could not resolve digest for $IMAGE_TAG within timeout — image link will be omitted from release notes"
-              fi
-              echo "tag=${IMAGE_TAG}" >> "$GITHUB_OUTPUT"
-              echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+      - name: Stage signed provenance bundle
+        run: cp "${{ steps.attest-binaries.outputs.bundle-path }}" "dist/${BINARY_NAME}-${GITHUB_REF_NAME}.sigstore.json"
 
-        - name: Append container image section to release notes
-          if: steps.image.outputs.digest != ''
-          run: |
-              cat >> RELEASE_NOTES.md <<EOF
+      # ─────────────────────────────────────────────────────────────────────
+      # Release notes — finalize-release.yml already updated main
+      # ─────────────────────────────────────────────────────────────────────
+      # CHANGELOG.md is generated and committed by finalize-release.yml,
+      # synchronously, before it merges main back into develop -- doing it
+      # there instead of here closes a race where this workflow (triggered
+      # asynchronously by the tag push) used to commit the changelog to
+      # main after finalize-release.yml had already synced develop,
+      # leaving develop permanently missing that commit. Checking out main
+      # here just gets onto the tip finalize-release.yml already updated.
+      - name: Checkout main
+        run: |
+          git checkout main
+          git pull origin main
 
-              ## Container Image
+      - name: Generate release notes
+        run: git-cliff --config .cliff.toml --latest --output RELEASE_NOTES.md
 
-              \`\`\`
-              docker pull ${{ steps.image.outputs.tag }}
-              \`\`\`
+      # ─────────────────────────────────────────────────────────────────────
+      # Container image — sign + attest the digest ko.yml published
+      # ─────────────────────────────────────────────────────────────────────
+      - name: Check crane
+        run: crane version
 
-              - Digest: \`${{ env.IMAGE_REPO }}@${{ steps.image.outputs.digest }}\`
-              - Package: https://github.com/blanketops/environments-server/pkgs/container/environments-server
-              EOF
+      - name: Login to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
-        - name: Create GitHub Release
-          uses: softprops/action-gh-release@v3
-          with:
-            body_path: RELEASE_NOTES.md
-          env:
-            GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # ko.yml builds and pushes this same tag concurrently (both fire on
+      # the same tag push) — poll rather than assume it's already there.
+      - name: Resolve container image digest
+        id: image
+        run: |
+          IMAGE_TAG="${IMAGE_REPO}:${GITHUB_REF_NAME}"
+          DIGEST=""
+          for i in $(seq 1 30); do
+            DIGEST=$(crane digest "$IMAGE_TAG" 2>/dev/null) && break
+            echo "Waiting for $IMAGE_TAG to be published ($i/30)..."
+            sleep 10
+          done
+          if [[ -z "$DIGEST" ]]; then
+            echo "::warning::Could not resolve digest for $IMAGE_TAG within timeout — image will not be signed or attested, and is omitted from release notes"
+          fi
+          echo "tag=${IMAGE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
 
-        - name: Release Summary
-          run: |
-              cat >> $GITHUB_STEP_SUMMARY <<EOF
-              # 📦 GitHub Release Published
+      - name: Sign container image
+        id: sign-image
+        if: steps.image.outputs.digest != ''
+        run: cosign sign --yes "${IMAGE_REPO}@${{ steps.image.outputs.digest }}"
 
-              **Version:** \`${{ github.ref_name }}\`
+      - name: Attest container image provenance
+        id: attest-image
+        if: steps.image.outputs.digest != ''
+        uses: actions/attest-build-provenance@v3
+        with:
+          subject-name: ${{ env.IMAGE_REPO }}
+          subject-digest: ${{ steps.image.outputs.digest }}
+          push-to-registry: true
 
-              ## Completed
+      - name: Append supply-chain section to release notes
+        run: |
+          {
+            echo
+            echo "## Binaries"
+            echo
+            echo "Signed SLSA build provenance for every binary and \`checksums.txt\`:"
+            echo
+            echo '```'
+            echo "gh attestation verify ${BINARY_NAME}-linux-amd64 -R ${GITHUB_REPOSITORY}"
+            echo '```'
+          } >> RELEASE_NOTES.md
 
-              - Generated CHANGELOG.md using git-cliff
-              - Committed changelog updates to main
-              - Generated release notes
-              - Published GitHub Release
+          if [ -n "${{ steps.image.outputs.digest }}" ]; then
+            cat >> RELEASE_NOTES.md <<EOF
 
-              ## Artifacts
+          ## Container Image
 
-              - CHANGELOG.md
-              - RELEASE_NOTES.md
-              - GitHub Release
+          \`\`\`
+          docker pull ${{ steps.image.outputs.tag }}
+          \`\`\`
 
-               ## Source Tag
+          - Digest: \`${IMAGE_REPO}@${{ steps.image.outputs.digest }}\`
+          - Package: https://github.com/blanketops/environments-server/pkgs/container/environments-server
+          - Signed with cosign (keyless) and attested with SLSA build provenance
 
-               \`${{ github.ref_name }}\`
+          \`\`\`
+          gh attestation verify oci://${{ steps.image.outputs.tag }} -R ${GITHUB_REPOSITORY}
+          \`\`\`
+          EOF
+          fi
 
-              ## Container Image
+      # ─────────────────────────────────────────────────────────────────────
+      # Publish
+      # ─────────────────────────────────────────────────────────────────────
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          body_path: RELEASE_NOTES.md
+          files: |
+            dist/${{ env.BINARY_NAME }}-*
+            dist/checksums.txt
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-              **Image:** \`${{ steps.image.outputs.tag }}\`
-              **Digest:** \`${{ steps.image.outputs.digest }}\`
+      - name: Release Summary
+        if: always()
+        run: |
+          STATUS="${{ job.status == 'success' && '✅ Release published' || '❌ Release failed' }}"
+          IMG_SIGNED="${{ steps.sign-image.outcome == 'success' && '✅' || '⚠️ skipped' }}"
+          IMG_ATTESTED="${{ steps.attest-image.outcome == 'success' && '✅' || '⚠️ skipped' }}"
+          BIN_ATTESTED="${{ steps.attest-binaries.outcome == 'success' && '✅' || '❌' }}"
+          ASSETS=$(ls dist 2>/dev/null | sed 's/^/- `/; s/$/`/')
 
-              EOF
+          cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+          # 📦 GitHub Release
+          **Status:** ${STATUS}
+          **Version:** \`${GITHUB_REF_NAME}\`
+          **Go Version:** \`$(go version | awk '{print $3}')\`
 
-        # The releaser (blanketops/environments-bots, as the Releaser App)
-        # attaches the tag and the published release to the Release issue,
-        # closes it and sets it to Done. It runs even when a step above
-        # failed: it then finds no published release, says so on the issue,
-        # and leaves it open.
-        - name: Releaser complete
-          if: always()
-          uses: blanketops/environments-bots/.github/actions/releaser@v0.0.3
-          with:
-            command: complete
-            release: ${{ github.ref_name }}
-            app-id: ${{ secrets.RELEASER_APP_ID }}
-            private-key: ${{ secrets.RELEASER_APP_PRIVATE_KEY }}
+          ## Supply Chain
+          | Subject | Signed | Provenance |
+          | --- | --- | --- |
+          | Binaries + checksums.txt | ${BIN_ATTESTED} (Sigstore bundle) | ${BIN_ATTESTED} |
+          | Container image | ${IMG_SIGNED} (cosign) | ${IMG_ATTESTED} |
+
+          ## Container Image
+          **Image:** \`${{ steps.image.outputs.tag }}\`
+          **Digest:** \`${{ steps.image.outputs.digest || 'not resolved' }}\`
+
+          ## Release Assets
+          ${ASSETS}
+          - \`RELEASE_NOTES.md\` (release body)
+          EOF
+
+      # The releaser (blanketops/environments-bots, as the Releaser App)
+      # attaches the tag and the published release to the Release issue,
+      # closes it and sets it to Done. It runs even when a step above
+      # failed: it then finds no published release, says so on the issue,
+      # and leaves it open.
+      - name: Releaser complete
+        if: always()
+        uses: blanketops/environments-bots/.github/actions/releaser@v0.0.3
+        with:
+          command: complete
+          release: ${{ github.ref_name }}
+          app-id: ${{ secrets.RELEASER_APP_ID }}
+          private-key: ${{ secrets.RELEASER_APP_PRIVATE_KEY }}
