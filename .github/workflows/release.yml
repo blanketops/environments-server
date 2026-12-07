@@ -111,7 +111,7 @@ jobs:
 
       - name: Attest binary provenance
         id: attest-binaries
-        uses: actions/attest-build-provenance@v3
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             dist/${{ env.BINARY_NAME }}-*
@@ -177,7 +177,7 @@ jobs:
       - name: Attest container image provenance
         id: attest-image
         if: steps.image.outputs.digest != ''
-        uses: actions/attest-build-provenance@v3
+        uses: actions/attest-build-provenance@v4
         with:
           subject-name: ${{ env.IMAGE_REPO }}
           subject-digest: ${{ steps.image.outputs.digest }}
