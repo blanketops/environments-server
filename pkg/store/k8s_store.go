@@ -71,6 +71,17 @@ type K8sStore struct {
 	client dynamic.Interface
 }
 
+// StoreInterface defines the contract for store operations.
+// This allows for mocking in tests.
+type StoreInterface interface {
+	List(kind, namespace string) ([]types.CRStatus, error)
+	Get(kind, namespace, name string) (types.CRStatus, error)
+	Create(kind, defaultNS string, body types.CreateBody) (types.CRStatus, error)
+	Patch(kind, namespace, name string, body types.PatchBody) (types.CRStatus, error)
+	Delete(kind, namespace, name string) (types.DeleteResponse, error)
+	GetEvents(kind, namespace, name string) ([]types.CREvent, error)
+}
+
 func NewK8sStore(config *rest.Config) (*K8sStore, error) {
 	dynamicClient, err := dynamic.NewForConfig(config)
 	if err != nil {
@@ -86,13 +97,19 @@ func (s *K8sStore) isKnown(kind string) bool {
 
 func (s *K8sStore) gvr(kind string) schema.GroupVersionResource {
 	gvk := GVKMap[kind]
+	// Handle irregular plurals
+	plural := map[string]string{
+		"gitrepositories": "gitrepositories",
+	}[kind]
+	if plural == "" {
+		plural = strings.ToLower(gvk.Kind) + "s"
+	}
 	return schema.GroupVersionResource{
 		Group:    gvk.Group,
 		Version:  gvk.Version,
-		Resource: strings.ToLower(gvk.Kind) + "s",
+		Resource: plural,
 	}
 }
-
 func (s *K8sStore) List(kind, namespace string) ([]types.CRStatus, error) {
 	if !s.isKnown(kind) {
 		return nil, storeErr(400, fmt.Sprintf("unknown kind: %s", kind), "BadRequest")
@@ -171,7 +188,9 @@ func (s *K8sStore) Create(kind, defaultNS string, body types.CreateBody) (types.
 		if err := json.Unmarshal(body.Spec, &specMap); err != nil {
 			return types.CRStatus{}, storeErr(500, err.Error(), "InternalServerError")
 		}
-		if err := unstructured.SetNestedMap(u.Object, specMap, "spec"); err != nil {
+		// Wrap in contract field for BlanketOps CRDs (all kinds in GVKMap)
+		contractMap := map[string]interface{}{"contract": specMap}
+		if err := unstructured.SetNestedMap(u.Object, contractMap, "spec"); err != nil {
 			return types.CRStatus{}, storeErr(500, err.Error(), "InternalServerError")
 		}
 	}
@@ -205,7 +224,9 @@ func (s *K8sStore) Patch(kind, namespace, name string, body types.PatchBody) (ty
 		if err := json.Unmarshal(body.Spec, &specMap); err != nil {
 			return types.CRStatus{}, storeErr(500, err.Error(), "InternalServerError")
 		}
-		if err := unstructured.SetNestedMap(u.Object, specMap, "spec"); err != nil {
+		// Wrap in contract field for BlanketOps CRDs (all kinds in GVKMap)
+		contractMap := map[string]interface{}{"contract": specMap}
+		if err := unstructured.SetNestedMap(u.Object, contractMap, "spec"); err != nil {
 			return types.CRStatus{}, storeErr(500, err.Error(), "InternalServerError")
 		}
 	}
@@ -437,8 +458,14 @@ type StoreError struct {
 	Reason  string
 }
 
-func storeErr(status int, message, reason string) *StoreError {
+// StoreErr creates a StoreError (exported for testing)
+func StoreErr(status int, message, reason string) *StoreError {
 	return &StoreError{Status: status, Message: message, Reason: reason}
+}
+
+// storeErr is the internal helper
+func storeErr(status int, message, reason string) *StoreError {
+	return StoreErr(status, message, reason)
 }
 
 func (e *StoreError) Error() string      { return e.Message }
