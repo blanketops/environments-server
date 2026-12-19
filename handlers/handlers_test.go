@@ -673,12 +673,12 @@ func TestHandleGet(t *testing.T) {
 
 	// Pre-populate store
 	item := types.CRStatus{
-		Name:      "test-build",
-		Namespace: "test-ns",
-		Kind:      "builds",
-		Phase:     "Running",
+		Name:       "test-build",
+		Namespace:  "test-ns",
+		Kind:       "builds",
+		Phase:      "Running",
 		Generation: 1,
-		Labels:    map[string]string{"app": "test"},
+		Labels:     map[string]string{"app": "test"},
 	}
 	mockStore.setItem("builds", "test-ns", "test-build", item)
 
@@ -811,13 +811,13 @@ func TestHandlePatch(t *testing.T) {
 
 	// Pre-populate store
 	item := types.CRStatus{
-		Name:      "test-build",
-		Namespace: "test-ns",
-		Kind:      "builds",
-		Phase:     "Running",
+		Name:       "test-build",
+		Namespace:  "test-ns",
+		Kind:       "builds",
+		Phase:      "Running",
 		Generation: 1,
-		Labels:    map[string]string{"app": "test"},
-		Spec:      json.RawMessage(`{"image":"ghcr.io/test/app:v1"}`),
+		Labels:     map[string]string{"app": "test"},
+		Spec:       json.RawMessage(`{"image":"ghcr.io/test/app:v1"}`),
 	}
 	mockStore.setItem("builds", "test-ns", "test-build", item)
 
@@ -847,7 +847,9 @@ func TestHandlePatch(t *testing.T) {
 		t.Errorf("Labels = %v, want version=v2", resp.Labels)
 	}
 	var specMap map[string]string
-	json.Unmarshal(resp.Spec, &specMap)
+	if err := json.Unmarshal(resp.Spec, &specMap); err != nil {
+		t.Fatalf("Unmarshal spec failed: %v", err)
+	}
 	if specMap["image"] != "ghcr.io/test/app:v2" {
 		t.Errorf("Spec image = %q, want ghcr.io/test/app:v2", specMap["image"])
 	}
@@ -966,10 +968,10 @@ func TestHandleEvents(t *testing.T) {
 
 	// Pre-populate store with resource
 	item := types.CRStatus{
-		Name:      "test-build",
-		Namespace: "test-ns",
-		Kind:      "builds",
-		Phase:     "Running",
+		Name:       "test-build",
+		Namespace:  "test-ns",
+		Kind:       "builds",
+		Phase:      "Running",
 		Generation: 1,
 	}
 	mockStore.setItem("builds", "test-ns", "test-build", item)
@@ -1025,10 +1027,10 @@ func TestHandleDebug(t *testing.T) {
 
 	// Pre-populate store
 	item := types.CRStatus{
-		Name:      "test-build",
-		Namespace: "test-ns",
-		Kind:      "builds",
-		Phase:     "Running",
+		Name:       "test-build",
+		Namespace:  "test-ns",
+		Kind:       "builds",
+		Phase:      "Running",
 		Generation: 1,
 		Conditions: []types.Condition{
 			{Type: "Ready", Status: "True", Reason: "Reconciled", Message: "Build completed"},
@@ -1071,10 +1073,10 @@ func TestHandleDebug_FailedPhase(t *testing.T) {
 	mux := SetupRoutes(mockStore)
 
 	item := types.CRStatus{
-		Name:      "test-build",
-		Namespace: "test-ns",
-		Kind:      "builds",
-		Phase:     "Failed",
+		Name:       "test-build",
+		Namespace:  "test-ns",
+		Kind:       "builds",
+		Phase:      "Failed",
 		Generation: 1,
 		Conditions: []types.Condition{
 			{Type: "Ready", Status: "False", Reason: "Failed", Message: "Build failed: image pull error"},
@@ -1164,7 +1166,9 @@ func TestFullCRUD_Build(t *testing.T) {
 		t.Fatalf("Get failed: %d", w.Code)
 	}
 	var item types.CRStatus
-	json.Unmarshal(w.Body.Bytes(), &item)
+	if err := json.Unmarshal(w.Body.Bytes(), &item); err != nil {
+		t.Fatalf("Get unmarshal failed: %v", err)
+	}
 	if item.Name != "crud-build" {
 		t.Errorf("Get: Name = %q, want crud-build", item.Name)
 	}
@@ -1177,7 +1181,9 @@ func TestFullCRUD_Build(t *testing.T) {
 		t.Fatalf("List failed: %d", w.Code)
 	}
 	var listResp types.ListResponse
-	json.Unmarshal(w.Body.Bytes(), &listResp)
+	if err := json.Unmarshal(w.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("List unmarshal failed: %v", err)
+	}
 	if listResp.Total != 1 {
 		t.Errorf("List: Total = %d, want 1", listResp.Total)
 	}
@@ -1195,7 +1201,9 @@ func TestFullCRUD_Build(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("Patch failed: %d", w.Code)
 	}
-	json.Unmarshal(w.Body.Bytes(), &item)
+	if err := json.Unmarshal(w.Body.Bytes(), &item); err != nil {
+		t.Fatalf("Patch unmarshal failed: %v", err)
+	}
 	if item.Generation != 2 {
 		t.Errorf("Patch: Generation = %d, want 2", item.Generation)
 	}
@@ -1366,7 +1374,9 @@ func TestMultipleNamespaces(t *testing.T) {
 	req = httptest.NewRequest(http.MethodGet, "/api/v1/builds?namespace=ns1", nil)
 	mux.ServeHTTP(w, req)
 	var resp types.ListResponse
-	json.Unmarshal(w.Body.Bytes(), &resp)
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("List ns1 unmarshal failed: %v", err)
+	}
 	if resp.Total != 1 {
 		t.Errorf("List ns1: Total = %d, want 1", resp.Total)
 	}
@@ -1378,7 +1388,9 @@ func TestMultipleNamespaces(t *testing.T) {
 	w = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodGet, "/api/v1/builds?namespace=ns2", nil)
 	mux.ServeHTTP(w, req)
-	json.Unmarshal(w.Body.Bytes(), &resp)
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("List ns2 unmarshal failed: %v", err)
+	}
 	if resp.Total != 1 {
 		t.Errorf("List ns2: Total = %d, want 1", resp.Total)
 	}
@@ -1390,7 +1402,9 @@ func TestMultipleNamespaces(t *testing.T) {
 	w = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodGet, "/api/v1/builds", nil)
 	mux.ServeHTTP(w, req)
-	json.Unmarshal(w.Body.Bytes(), &resp)
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("List all unmarshal failed: %v", err)
+	}
 	if resp.Total != 2 {
 		t.Errorf("List all: Total = %d, want 2", resp.Total)
 	}
@@ -1419,10 +1433,10 @@ func TestBuildDebugInfo_PendingPhase(t *testing.T) {
 	mux := SetupRoutes(mockStore)
 
 	item := types.CRStatus{
-		Name:      "test-build",
-		Namespace: "test-ns",
-		Kind:      "builds",
-		Phase:     "Pending",
+		Name:       "test-build",
+		Namespace:  "test-ns",
+		Kind:       "builds",
+		Phase:      "Pending",
 		Generation: 1,
 	}
 	mockStore.setItem("builds", "test-ns", "test-build", item)
@@ -1436,7 +1450,9 @@ func TestBuildDebugInfo_PendingPhase(t *testing.T) {
 	}
 
 	var resp types.DebugInfo
-	json.Unmarshal(w.Body.Bytes(), &resp)
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("Pending debug unmarshal failed: %v", err)
+	}
 	if resp.QueueDepth != 1 {
 		t.Errorf("QueueDepth = %d, want 1 for Pending", resp.QueueDepth)
 	}
@@ -1454,10 +1470,10 @@ func TestBuildDebugInfo_UnknownPhase(t *testing.T) {
 	mux := SetupRoutes(mockStore)
 
 	item := types.CRStatus{
-		Name:      "test-build",
-		Namespace: "test-ns",
-		Kind:      "builds",
-		Phase:     "Unknown",
+		Name:       "test-build",
+		Namespace:  "test-ns",
+		Kind:       "builds",
+		Phase:      "Unknown",
 		Generation: 1,
 	}
 	mockStore.setItem("builds", "test-ns", "test-build", item)
@@ -1471,7 +1487,9 @@ func TestBuildDebugInfo_UnknownPhase(t *testing.T) {
 	}
 
 	var resp types.DebugInfo
-	json.Unmarshal(w.Body.Bytes(), &resp)
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("Unknown debug unmarshal failed: %v", err)
+	}
 	if resp.QueueDepth != -1 {
 		t.Errorf("QueueDepth = %d, want -1 for Unknown", resp.QueueDepth)
 	}
@@ -1704,7 +1722,9 @@ func TestEnvironment_Workflow(t *testing.T) {
 	req = httptest.NewRequest(http.MethodGet, "/api/v1/environments?namespace=test-ns", nil)
 	mux.ServeHTTP(w, req)
 	var resp types.ListResponse
-	json.Unmarshal(w.Body.Bytes(), &resp)
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("Environments list unmarshal failed: %v", err)
+	}
 	if resp.Total != 1 {
 		t.Errorf("Environments list: Total = %d, want 1", resp.Total)
 	}
