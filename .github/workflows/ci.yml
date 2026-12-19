@@ -1,27 +1,64 @@
+# =============================================================================
+# ci.yml — BlanketOps Environments Server CI (Self-Hosted + Rich Summaries)
+#
+# Three-job pipeline:
+#   1. test   — verifies modules, runs vet and the race-enabled test suite,
+#               and compile-checks the server. Runs on every push to main or
+#               develop and every pull request targeting either.
+#   2. lint   — golangci-lint pinned to v2.15.0 so CI and local runs use the
+#               same binary and the same Go-built export data. Same scope as
+#               test.
+#   3. build  — builds the stripped environments-server binary and uploads it
+#               as a short-lived workflow artifact. Push to main or develop
+#               only, after test and lint both pass.
+#
+# Go is installed once per self-hosted runner to /usr/local/go, at the version
+# go.mod declares, and reused across workflow runs — no actions/setup-go
+# downloads on subsequent runs. Bumping go.mod is the only step needed to
+# move CI to a new Go release.
+# =============================================================================
+
 name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, develop]
   pull_request:
-    branches: [main]
+    branches: [main, develop]
 
 permissions:
   contents: read
 
+env:
+  BINARY_NAME: environments-server
+  GOLANGCI_LINT_VERSION: v2.15.0
+
 jobs:
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # Job 1: Test
+  # Scope: push to main/develop, pull requests targeting main/develop.
+  # ───────────────────────────────────────────────────────────────────────────
   test:
-    name: Test
+    name: Vet, Test, Build Check
     runs-on: self-hosted
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Set up Go
-        uses: actions/setup-go@v7
-        with:
-          go-version: '1.26'
-          cache: true
+      - name: Ensure Go installed
+        run: |
+          GO_VERSION=$(grep '^go ' go.mod | awk '{print $2}')
+          if [ ! -x "/usr/local/go/bin/go" ] || ! /usr/local/go/bin/go version | grep -q "go${GO_VERSION}"; then
+            echo "Installing Go $GO_VERSION"
+            cd /tmp
+            curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" -o go.tar.gz
+            sudo rm -rf /usr/local/go
+            sudo tar -C /usr/local -xzf go.tar.gz
+          fi
+          echo "/usr/local/go/bin" >> $GITHUB_PATH
+          go version
 
       - name: Download dependencies
         run: go mod download
@@ -29,55 +66,165 @@ jobs:
       - name: Verify dependencies
         run: go mod verify
 
-      - name: Run tests
-        run: go test -v -race -count=1 ./...
-
       - name: Vet
         run: go vet ./...
 
-      - name: Build
-        run: go build -v -ldflags="-s -w" .
+      - name: Run tests
+        id: test
+        timeout-minutes: 20
+        run: |
+          set +e
+          go test -race -count=1 -json ./... > "${RUNNER_TEMP}/go-test.json"
+          code=$?
+          echo "exit=${code}" >> "$GITHUB_OUTPUT"
+          exit ${code}
 
+      - name: Build check
+        run: go build -ldflags="-s -w" -o /dev/null .
+
+      - name: Summary
+        if: always()
+        run: |
+          STATUS="${{ job.status == 'success' && '✅ All checks passed' || '❌ Checks failed' }}"
+          PASSED=$(grep -c '"Action":"pass","Package":"[^"]*","Test"' "${RUNNER_TEMP}/go-test.json" 2>/dev/null || echo 0)
+          FAILED=$(grep -c '"Action":"fail","Package":"[^"]*","Test"' "${RUNNER_TEMP}/go-test.json" 2>/dev/null || echo 0)
+          SKIPPED=$(grep -c '"Action":"skip","Package":"[^"]*","Test"' "${RUNNER_TEMP}/go-test.json" 2>/dev/null || echo 0)
+          FAILED_TESTS=$(grep '"Action":"fail","Package":"[^"]*","Test"' "${RUNNER_TEMP}/go-test.json" 2>/dev/null \
+            | sed -E 's/.*"Package":"([^"]*)","Test":"([^"]*)".*/- `\2` (\1)/' | head -20)
+
+          cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+          # 🧪 Test Report
+          **Status:** ${STATUS}
+          **Go Version:** \`$(go version | awk '{print $3}')\`
+          **Commit:** \`${{ github.sha }}\`
+
+          | Result | Count |
+          | --- | --- |
+          | ✅ Passed | ${PASSED} |
+          | ❌ Failed | ${FAILED} |
+          | ⏭️ Skipped | ${SKIPPED} |
+
+          ## Checks Executed
+          | Step | Tool |
+          | --- | --- |
+          | Verify | \`go mod verify\` |
+          | Vet | \`go vet\` |
+          | Test | \`go test -race\` |
+          | Build | \`go build -ldflags="-s -w"\` |
+          EOF
+
+          if [ -n "${FAILED_TESTS}" ]; then
+            printf '\n## Failed Tests\n%s\n' "${FAILED_TESTS}" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # Job 2: Lint
+  # Scope: push to main/develop, pull requests targeting main/develop.
+  # Pinned golangci-lint so local `golangci-lint run` matches CI exactly.
+  # ───────────────────────────────────────────────────────────────────────────
   lint:
     name: Lint
     runs-on: self-hosted
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Set up Go
-        uses: actions/setup-go@v7
-        with:
-          go-version: '1.26'
-          cache: true
+      - name: Ensure Go installed
+        run: |
+          GO_VERSION=$(grep '^go ' go.mod | awk '{print $2}')
+          if [ ! -x "/usr/local/go/bin/go" ] || ! /usr/local/go/bin/go version | grep -q "go${GO_VERSION}"; then
+            echo "Installing Go $GO_VERSION"
+            cd /tmp
+            curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" -o go.tar.gz
+            sudo rm -rf /usr/local/go
+            sudo tar -C /usr/local -xzf go.tar.gz
+          fi
+          echo "/usr/local/go/bin" >> $GITHUB_PATH
+          go version
 
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v9
         with:
-          version: latest
+          version: ${{ env.GOLANGCI_LINT_VERSION }}
+          install-mode: binary
           args: --timeout=10m
 
+      - name: Summary
+        if: always()
+        run: |
+          STATUS="${{ job.status == 'success' && '✅ Lint clean' || '❌ Lint findings — see the golangci-lint step' }}"
+          cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+          # 🔍 Lint Report
+          **Status:** ${STATUS}
+          **golangci-lint:** \`${{ env.GOLANGCI_LINT_VERSION }}\`
+          **Go Version:** \`$(go version | awk '{print $3}')\`
+          **Config:** \`.golangci.yml\`
+
+          Reproduce locally:
+          \`\`\`
+          golangci-lint run ./...
+          \`\`\`
+          EOF
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # Job 3: Build
+  # Scope: push to main/develop only, after test and lint pass.
+  # ───────────────────────────────────────────────────────────────────────────
   build:
-    name: Build binary
+    name: Build Binary
     runs-on: self-hosted
     needs: [test, lint]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop')
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Set up Go
-        uses: actions/setup-go@v7
-        with:
-          go-version: '1.26'
-          cache: true
+      - name: Ensure Go installed
+        run: |
+          GO_VERSION=$(grep '^go ' go.mod | awk '{print $2}')
+          if [ ! -x "/usr/local/go/bin/go" ] || ! /usr/local/go/bin/go version | grep -q "go${GO_VERSION}"; then
+            echo "Installing Go $GO_VERSION"
+            cd /tmp
+            curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" -o go.tar.gz
+            sudo rm -rf /usr/local/go
+            sudo tar -C /usr/local -xzf go.tar.gz
+          fi
+          echo "/usr/local/go/bin" >> $GITHUB_PATH
+          go version
 
       - name: Build
-        run: go build -v -ldflags="-s -w" -o environments-server .
+        run: go build -v -ldflags="-s -w" -o "${BINARY_NAME}" .
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
-          name: environments-server
-          path: environments-server
+          name: ${{ env.BINARY_NAME }}
+          path: ${{ env.BINARY_NAME }}
           retention-days: 7
+
+      - name: Summary
+        if: always()
+        run: |
+          STATUS="${{ job.status == 'success' && '✅ Binary built' || '❌ Build failed' }}"
+          if [ -f "${BINARY_NAME}" ]; then
+            SIZE=$(du -h "${BINARY_NAME}" | cut -f1)
+            SHA=$(sha256sum "${BINARY_NAME}" | cut -d' ' -f1)
+          else
+            SIZE="n/a"; SHA="n/a"
+          fi
+          cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+          # 🔨 Binary Build
+          **Status:** ${STATUS}
+          **Go Version:** \`$(go version | awk '{print $3}')\`
+          **Branch:** \`${{ github.ref_name }}\`
+          **Commit:** \`${{ github.sha }}\`
+
+          | Key | Value |
+          | --- | --- |
+          | Binary | \`${BINARY_NAME}\` |
+          | Size | ${SIZE} |
+          | SHA-256 | \`${SHA}\` |
+          | Artifact retention | 7 days |
+          EOF
