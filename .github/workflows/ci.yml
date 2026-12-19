@@ -73,8 +73,18 @@ jobs:
         id: test
         timeout-minutes: 20
         run: |
+          # -race needs cgo and a C compiler; the runner defaults CGO_ENABLED=0.
+          RACE=""
+          if command -v gcc >/dev/null 2>&1; then
+            export CGO_ENABLED=1
+            RACE="-race"
+          else
+            echo "::warning::gcc not found on runner — running tests without -race"
+          fi
+          echo "race=${RACE:-off}" >> "$GITHUB_OUTPUT"
+
           set +e
-          go test -race -count=1 -json ./... > "${RUNNER_TEMP}/go-test.json"
+          go test ${RACE} -count=1 -json ./... > "${RUNNER_TEMP}/go-test.json"
           code=$?
           echo "exit=${code}" >> "$GITHUB_OUTPUT"
           exit ${code}
@@ -109,7 +119,7 @@ jobs:
           | --- | --- |
           | Verify | \`go mod verify\` |
           | Vet | \`go vet\` |
-          | Test | \`go test -race\` |
+          | Test | \`go test\` (race detector: ${{ steps.test.outputs.race }}) |
           | Build | \`go build -ldflags="-s -w"\` |
           EOF
 

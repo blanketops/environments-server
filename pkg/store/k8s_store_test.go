@@ -16,12 +16,16 @@ limitations under the License.
 package store
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 
 	"github.com/blanketops/environments-server/pkg/types"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic/fake"
 )
 
@@ -31,14 +35,26 @@ type TestStore struct {
 	client *fake.FakeDynamicClient
 }
 
-// scheme provides the necessary scheme for the fake client
-// We need to register our CRD types
+// scheme provides the necessary scheme for the fake client.
+// Both singular and list kinds must be registered so that the fake dynamic
+// client can handle List calls (which return an UnstructuredList).
+// We also register the events.k8s.io/v1 GVR used by GetEvents.
 var scheme = func() *runtime.Scheme {
 	s := runtime.NewScheme()
-	// Add the known kinds to the scheme
 	for _, gvk := range GVKMap {
 		s.AddKnownTypes(gvk.GroupVersion(), &unstructured.Unstructured{})
+		s.AddKnownTypeWithName(
+			schema.GroupVersionKind{Group: gvk.Group, Version: gvk.Version, Kind: gvk.Kind + "List"},
+			&unstructured.UnstructuredList{},
+		)
 	}
+	// events.k8s.io/v1 — used by GetEvents
+	eventsGV := schema.GroupVersion{Group: "events.k8s.io", Version: "v1"}
+	s.AddKnownTypes(eventsGV, &unstructured.Unstructured{})
+	s.AddKnownTypeWithName(
+		schema.GroupVersionKind{Group: "events.k8s.io", Version: "v1", Kind: "EventList"},
+		&unstructured.UnstructuredList{},
+	)
 	return s
 }()
 
@@ -103,7 +119,7 @@ func TestK8sStore_GVR(t *testing.T) {
 		{"packages", "environments.blanketops.dev", "v1alpha1", "packages"},
 		{"serviceunits", "environments.blanketops.dev", "v1alpha1", "serviceunits"},
 		{"deployments", "environments.blanketops.dev", "v1alpha1", "deployments"},
-		{"gitrepositories", "sources.blanketops.dev", "v1alpha1", "gitrepositorys"},
+		{"gitrepositories", "sources.blanketops.dev", "v1alpha1", "gitrepositories"},
 		{"githubevents", "events.blanketops.dev", "v1alpha1", "githubevents"},
 		{"routes", "networks.blanketops.dev", "v1alpha1", "routes"},
 		{"domains", "networks.blanketops.dev", "v1alpha1", "domains"},
@@ -474,4 +490,456 @@ func TestCapitalize(t *testing.T) {
 			}
 		})
 	}
+}
+
+// ── CRUD tests via fake dynamic client ────────────────────────────────────────
+
+// seedObj seeds a minimal unstructured object into the fake store for a given kind.
+func seedObj(ts *TestStore, kind, namespace, name string) *unstructured.Unstructured {
+	gvk := GVKMap[kind]
+	gvr := ts.gvr(kind)
+	u := &unstructured.Unstructured{}
+	u.SetKind(gvk.Kind)
+	u.SetAPIVersion(gvk.GroupVersion().String())
+	u.SetName(name)
+	u.SetNamespace(namespace)
+	u.SetUID(k8stypes.UID(name + "-uid"))
+	_, _ = ts.client.Resource(gvr).Namespace(namespace).Create(
+		context.Background(), u, metav1.CreateOptions{},
+	)
+	return u
+}
+
+// seedEvent seeds a fake Kubernetes event into the fake store that references obj.
+func seedEvent(ts *TestStore, namespace, eventName string, obj *unstructured.Unstructured) {
+	e := &unstructured.Unstructured{}
+	e.SetKind("Event")
+	e.SetAPIVersion("events.k8s.io/v1")
+	e.SetName(eventName)
+	e.SetNamespace(namespace)
+	_ = unstructured.SetNestedField(e.Object, "Normal", "type")
+	_ = unstructured.SetNestedField(e.Object, "Reconciled", "reason")
+	_ = unstructured.SetNestedField(e.Object, "resource reconciled", "message")
+	_ = unstructured.SetNestedField(e.Object, int64(1), "count")
+	_ = unstructured.SetNestedField(e.Object, "2026-01-01T00:00:00Z", "firstTimestamp")
+	_ = unstructured.SetNestedField(e.Object, "2026-01-01T00:00:00Z", "lastTimestamp")
+	// involvedObject matches by name+namespace (UID is empty in fake client created objects)
+	_ = unstructured.SetNestedField(e.Object, obj.GetName(), "involvedObject", "name")
+	_ = unstructured.SetNestedField(e.Object, obj.GetNamespace(), "involvedObject", "namespace")
+	_, _ = ts.client.Resource(EventsGVR).Namespace(namespace).Create(
+		context.Background(), e, metav1.CreateOptions{},
+	)
+}
+
+func TestK8sStore_List(t *testing.T) {
+	ts := NewTestStore()
+
+	// Seed two environments in default, one in staging
+	seedObj(ts, "environments", "default", "env-a")
+	seedObj(ts, "environments", "default", "env-b")
+	seedObj(ts, "environments", "staging", "env-c")
+
+	t.Run("all namespaces", func(t *testing.T) {
+		items, err := ts.List("environments", "")
+		if err != nil {
+			t.Fatalf("List error: %v", err)
+		}
+		if len(items) != 3 {
+			t.Errorf("got %d items, want 3", len(items))
+		}
+	})
+
+	t.Run("filtered namespace", func(t *testing.T) {
+		items, err := ts.List("environments", "default")
+		if err != nil {
+			t.Fatalf("List error: %v", err)
+		}
+		if len(items) != 2 {
+			t.Errorf("got %d items in default, want 2", len(items))
+		}
+	})
+
+	t.Run("empty namespace returns nothing", func(t *testing.T) {
+		items, err := ts.List("environments", "other")
+		if err != nil {
+			t.Fatalf("List error: %v", err)
+		}
+		if len(items) != 0 {
+			t.Errorf("got %d items in other, want 0", len(items))
+		}
+	})
+
+	t.Run("unknown kind", func(t *testing.T) {
+		_, err := ts.List("unknown", "default")
+		if err == nil {
+			t.Fatal("expected error for unknown kind, got nil")
+		}
+		se, ok := err.(*StoreError)
+		if !ok || se.Status != 400 {
+			t.Errorf("want 400 BadRequest, got %v", err)
+		}
+	})
+}
+
+func TestK8sStore_Get(t *testing.T) {
+	ts := NewTestStore()
+	seedObj(ts, "builds", "default", "build-1")
+
+	t.Run("found", func(t *testing.T) {
+		cr, err := ts.Get("builds", "default", "build-1")
+		if err != nil {
+			t.Fatalf("Get error: %v", err)
+		}
+		if cr.Name != "build-1" {
+			t.Errorf("Name = %q, want build-1", cr.Name)
+		}
+		if cr.Kind != "builds" {
+			t.Errorf("Kind = %q, want builds", cr.Kind)
+		}
+	})
+
+	t.Run("not found", func(t *testing.T) {
+		_, err := ts.Get("builds", "default", "missing")
+		if err == nil {
+			t.Fatal("expected error, got nil")
+		}
+		se, ok := err.(*StoreError)
+		if !ok || se.Status != 404 {
+			t.Errorf("want 404 NotFound, got %v", err)
+		}
+	})
+
+	t.Run("unknown kind", func(t *testing.T) {
+		_, err := ts.Get("unknown", "default", "foo")
+		if err == nil {
+			t.Fatal("expected error, got nil")
+		}
+		se, ok := err.(*StoreError)
+		if !ok || se.Status != 404 {
+			t.Errorf("want 404 for unknown kind, got %v", err)
+		}
+	})
+}
+
+func TestK8sStore_Create(t *testing.T) {
+	ts := NewTestStore()
+
+	t.Run("minimal — no spec", func(t *testing.T) {
+		body := types.CreateBody{
+			Metadata: types.CreateMetadata{Name: "pkg-1", Namespace: "default"},
+		}
+		cr, err := ts.Create("packages", "default", body)
+		if err != nil {
+			t.Fatalf("Create error: %v", err)
+		}
+		if cr.Name != "pkg-1" {
+			t.Errorf("Name = %q, want pkg-1", cr.Name)
+		}
+		if cr.Kind != "packages" {
+			t.Errorf("Kind = %q, want packages", cr.Kind)
+		}
+	})
+
+	t.Run("with spec — wraps in contract", func(t *testing.T) {
+		specJSON := json.RawMessage(`{"image":"nginx:latest","replicas":2}`)
+		body := types.CreateBody{
+			Metadata: types.CreateMetadata{Name: "pkg-2", Namespace: "default"},
+			Spec:     specJSON,
+		}
+		cr, err := ts.Create("packages", "default", body)
+		if err != nil {
+			t.Fatalf("Create error: %v", err)
+		}
+		if cr.Name != "pkg-2" {
+			t.Errorf("Name = %q, want pkg-2", cr.Name)
+		}
+	})
+
+	t.Run("with labels and annotations", func(t *testing.T) {
+		body := types.CreateBody{
+			Metadata: types.CreateMetadata{
+				Name:        "pkg-3",
+				Namespace:   "default",
+				Labels:      map[string]string{"env": "test"},
+				Annotations: map[string]string{"note": "ci"},
+			},
+		}
+		cr, err := ts.Create("packages", "default", body)
+		if err != nil {
+			t.Fatalf("Create error: %v", err)
+		}
+		if cr.Labels["env"] != "test" {
+			t.Errorf("Labels[env] = %q, want test", cr.Labels["env"])
+		}
+		if cr.Annotations["note"] != "ci" {
+			t.Errorf("Annotations[note] = %q, want ci", cr.Annotations["note"])
+		}
+	})
+
+	t.Run("namespace falls back to defaultNS", func(t *testing.T) {
+		body := types.CreateBody{
+			Metadata: types.CreateMetadata{Name: "pkg-4"}, // no namespace
+		}
+		cr, err := ts.Create("packages", "staging", body)
+		if err != nil {
+			t.Fatalf("Create error: %v", err)
+		}
+		if cr.Namespace != "staging" {
+			t.Errorf("Namespace = %q, want staging", cr.Namespace)
+		}
+	})
+
+	t.Run("empty name", func(t *testing.T) {
+		body := types.CreateBody{Metadata: types.CreateMetadata{}}
+		_, err := ts.Create("packages", "default", body)
+		if err == nil {
+			t.Fatal("expected error for empty name")
+		}
+		se, ok := err.(*StoreError)
+		if !ok || se.Status != 400 {
+			t.Errorf("want 400 BadRequest, got %v", err)
+		}
+	})
+
+	t.Run("unknown kind", func(t *testing.T) {
+		body := types.CreateBody{Metadata: types.CreateMetadata{Name: "x"}}
+		_, err := ts.Create("unknown", "default", body)
+		if err == nil {
+			t.Fatal("expected error for unknown kind")
+		}
+		se, ok := err.(*StoreError)
+		if !ok || se.Status != 400 {
+			t.Errorf("want 400 BadRequest, got %v", err)
+		}
+	})
+
+	t.Run("already exists", func(t *testing.T) {
+		body := types.CreateBody{Metadata: types.CreateMetadata{Name: "pkg-1", Namespace: "default"}}
+		_, err := ts.Create("packages", "default", body)
+		if err == nil {
+			t.Fatal("expected conflict error")
+		}
+		se, ok := err.(*StoreError)
+		if !ok || se.Status != 409 {
+			t.Errorf("want 409 AlreadyExists, got %v", err)
+		}
+	})
+}
+
+func TestK8sStore_Patch(t *testing.T) {
+	t.Run("spec only", func(t *testing.T) {
+		ts := NewTestStore()
+		seedObj(ts, "deployments", "default", "dep-1")
+
+		specJSON := json.RawMessage(`{"image":"nginx:1.25"}`)
+		body := types.PatchBody{Spec: specJSON}
+		cr, err := ts.Patch("deployments", "default", "dep-1", body)
+		if err != nil {
+			t.Fatalf("Patch error: %v", err)
+		}
+		if cr.Name != "dep-1" {
+			t.Errorf("Name = %q, want dep-1", cr.Name)
+		}
+	})
+
+	t.Run("metadata labels only", func(t *testing.T) {
+		ts := NewTestStore()
+		seedObj(ts, "deployments", "default", "dep-2")
+
+		body := types.PatchBody{
+			Metadata: &types.PatchMetadata{Labels: map[string]string{"tier": "web"}},
+		}
+		cr, err := ts.Patch("deployments", "default", "dep-2", body)
+		if err != nil {
+			t.Fatalf("Patch error: %v", err)
+		}
+		if cr.Labels["tier"] != "web" {
+			t.Errorf("Labels[tier] = %q, want web", cr.Labels["tier"])
+		}
+	})
+
+	t.Run("metadata annotations only", func(t *testing.T) {
+		ts := NewTestStore()
+		seedObj(ts, "deployments", "default", "dep-3")
+
+		body := types.PatchBody{
+			Metadata: &types.PatchMetadata{Annotations: map[string]string{"revision": "42"}},
+		}
+		cr, err := ts.Patch("deployments", "default", "dep-3", body)
+		if err != nil {
+			t.Fatalf("Patch error: %v", err)
+		}
+		if cr.Annotations["revision"] != "42" {
+			t.Errorf("Annotations[revision] = %q, want 42", cr.Annotations["revision"])
+		}
+	})
+
+	t.Run("spec and metadata together", func(t *testing.T) {
+		ts := NewTestStore()
+		seedObj(ts, "deployments", "default", "dep-4")
+
+		specJSON := json.RawMessage(`{"replicas":3}`)
+		body := types.PatchBody{
+			Spec:     specJSON,
+			Metadata: &types.PatchMetadata{Labels: map[string]string{"scale": "up"}},
+		}
+		cr, err := ts.Patch("deployments", "default", "dep-4", body)
+		if err != nil {
+			t.Fatalf("Patch error: %v", err)
+		}
+		if cr.Labels["scale"] != "up" {
+			t.Errorf("Labels[scale] = %q, want up", cr.Labels["scale"])
+		}
+	})
+
+	t.Run("metadata nil — no panic", func(t *testing.T) {
+		ts := NewTestStore()
+		seedObj(ts, "deployments", "default", "dep-5")
+
+		specJSON := json.RawMessage(`{"replicas":1}`)
+		body := types.PatchBody{Spec: specJSON, Metadata: nil}
+		_, err := ts.Patch("deployments", "default", "dep-5", body)
+		if err != nil {
+			t.Fatalf("Patch with nil Metadata must not panic or error: %v", err)
+		}
+	})
+
+	t.Run("not found", func(t *testing.T) {
+		ts := NewTestStore()
+		body := types.PatchBody{Spec: json.RawMessage(`{}`)}
+		_, err := ts.Patch("deployments", "default", "missing", body)
+		if err == nil {
+			t.Fatal("expected error for missing resource")
+		}
+		se, ok := err.(*StoreError)
+		if !ok || se.Status != 404 {
+			t.Errorf("want 404 NotFound, got %v", err)
+		}
+	})
+
+	t.Run("unknown kind", func(t *testing.T) {
+		ts := NewTestStore()
+		body := types.PatchBody{Spec: json.RawMessage(`{}`)}
+		_, err := ts.Patch("unknown", "default", "foo", body)
+		if err == nil {
+			t.Fatal("expected error for unknown kind")
+		}
+		se, ok := err.(*StoreError)
+		if !ok || se.Status != 404 {
+			t.Errorf("want 404 for unknown kind, got %v", err)
+		}
+	})
+}
+
+func TestK8sStore_Delete(t *testing.T) {
+	t.Run("success", func(t *testing.T) {
+		ts := NewTestStore()
+		seedObj(ts, "serviceunits", "default", "su-1")
+
+		resp, err := ts.Delete("serviceunits", "default", "su-1")
+		if err != nil {
+			t.Fatalf("Delete error: %v", err)
+		}
+		if !resp.Deleted {
+			t.Error("Deleted should be true")
+		}
+		if resp.Name != "su-1" {
+			t.Errorf("Name = %q, want su-1", resp.Name)
+		}
+
+		// Resource must be gone
+		_, err = ts.Get("serviceunits", "default", "su-1")
+		if err == nil {
+			t.Error("expected 404 after delete, got nil")
+		}
+	})
+
+	t.Run("not found", func(t *testing.T) {
+		ts := NewTestStore()
+		_, err := ts.Delete("serviceunits", "default", "missing")
+		if err == nil {
+			t.Fatal("expected error for missing resource")
+		}
+		se, ok := err.(*StoreError)
+		if !ok || se.Status != 404 {
+			t.Errorf("want 404 NotFound, got %v", err)
+		}
+	})
+
+	t.Run("unknown kind", func(t *testing.T) {
+		ts := NewTestStore()
+		_, err := ts.Delete("unknown", "default", "foo")
+		if err == nil {
+			t.Fatal("expected error for unknown kind")
+		}
+		se, ok := err.(*StoreError)
+		if !ok || se.Status != 404 {
+			t.Errorf("want 404 for unknown kind, got %v", err)
+		}
+	})
+}
+
+func TestK8sStore_GetEvents(t *testing.T) {
+	t.Run("returns matching events by name+namespace", func(t *testing.T) {
+		ts := NewTestStore()
+		obj := seedObj(ts, "environments", "default", "env-with-events")
+		seedEvent(ts, "default", "evt-1", obj)
+		seedEvent(ts, "default", "evt-2", obj)
+		// Seed an event for a different resource — must not appear
+		other := seedObj(ts, "environments", "default", "other-env")
+		seedEvent(ts, "default", "evt-other", other)
+
+		events, err := ts.GetEvents("environments", "default", "env-with-events")
+		if err != nil {
+			t.Fatalf("GetEvents error: %v", err)
+		}
+		if len(events) != 2 {
+			t.Errorf("got %d events, want 2", len(events))
+		}
+		for _, e := range events {
+			if e.Type != "Normal" {
+				t.Errorf("Type = %q, want Normal", e.Type)
+			}
+			if e.Reason != "Reconciled" {
+				t.Errorf("Reason = %q, want Reconciled", e.Reason)
+			}
+		}
+	})
+
+	t.Run("no events", func(t *testing.T) {
+		ts := NewTestStore()
+		seedObj(ts, "environments", "default", "quiet-env")
+
+		events, err := ts.GetEvents("environments", "default", "quiet-env")
+		if err != nil {
+			t.Fatalf("GetEvents error: %v", err)
+		}
+		if len(events) != 0 {
+			t.Errorf("got %d events, want 0", len(events))
+		}
+	})
+
+	t.Run("unknown kind", func(t *testing.T) {
+		ts := NewTestStore()
+		_, err := ts.GetEvents("unknown", "default", "foo")
+		if err == nil {
+			t.Fatal("expected error for unknown kind")
+		}
+		se, ok := err.(*StoreError)
+		if !ok || se.Status != 404 {
+			t.Errorf("want 404 for unknown kind, got %v", err)
+		}
+	})
+
+	t.Run("resource not found", func(t *testing.T) {
+		ts := NewTestStore()
+		_, err := ts.GetEvents("environments", "default", "missing")
+		if err == nil {
+			t.Fatal("expected error for missing resource")
+		}
+		se, ok := err.(*StoreError)
+		if !ok || se.Status != 404 {
+			t.Errorf("want 404 for missing resource, got %v", err)
+		}
+	})
 }
