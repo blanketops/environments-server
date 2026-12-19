@@ -90,6 +90,19 @@ func NewK8sStore(config *rest.Config) (*K8sStore, error) {
 	return &K8sStore{client: dynamicClient}, nil
 }
 
+// NewWithClient constructs a K8sStore from an existing dynamic.Interface.
+// Intended for testing with a fake client.
+func NewWithClient(c dynamic.Interface) *K8sStore {
+	return &K8sStore{client: c}
+}
+
+// GVR returns the GroupVersionResource for the given kind.
+// Intended for use in tests that need to seed objects directly via the fake client.
+func GVR(kind string) schema.GroupVersionResource {
+	s := &K8sStore{}
+	return s.gvr(kind)
+}
+
 func (s *K8sStore) isKnown(kind string) bool {
 	_, ok := GVKMap[kind]
 	return ok
